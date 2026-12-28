@@ -1,0 +1,923 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Disposable Pensieve onboarding staging API for verified fixture identities only; independent from production Terraform resources and state.",
+  "Metadata": {
+    "AWSToolsMetrics": {
+      "AWSAgentToolkit": "aws-cloudformation@3"
+    },
+    "com.aws.cloudformation.Context": {
+      "arch": "HTTP API → Lambda uses staging-only DDB, S3, vectors, Cognito. SES permits only approved fixture recipients. No worker or public DNS.",
+      "must": [
+        "No production storage, role, Cognito, domain or Terraform state",
+        "No user data except authorized synthetic fixtures",
+        "No public signup outside fixture addresses",
+        "Short-lived staging; delete stack and separate SecureString/artifacts after verification"
+      ]
+    }
+  },
+  "Parameters": {
+    "ArtifactBucket": {
+      "Type": "String",
+      "AllowedPattern": "^pensieve-onboarding-stage-artifacts-[0-9]{12}-us-east-1$"
+    },
+    "ArtifactKey": {
+      "Type": "String",
+      "AllowedPattern": "^[0-9a-f]{40}/pensieve-aws\\.zip$"
+    },
+    "FixtureEmails": {
+      "Type": "CommaDelimitedList",
+      "Description": "Exactly the approved test addresses; staging Cognito trigger and SES IAM use this list."
+    },
+    "SesIdentityArn": {
+      "Type": "String",
+      "AllowedPattern": "^arn:aws:ses:us-east-1:[0-9]{12}:identity/mail\\.doctorew\\.com$"
+    },
+    "SenderEmail": {
+      "Type": "String",
+      "AllowedValues": [
+        "share@mail.doctorew.com"
+      ],
+      "Default": "share@mail.doctorew.com"
+    },
+    "OwnerTokenParameter": {
+      "Type": "String",
+      "AllowedValues": [
+        "/pensieve/onboarding-stage/owner-token"
+      ]
+    }
+  },
+  "Resources": {
+    "Data": {
+      "Type": "AWS::DynamoDB::Table",
+      "Properties": {
+        "TableName": {
+          "Fn::Sub": "${AWS::StackName}-data"
+        },
+        "BillingMode": "PAY_PER_REQUEST",
+        "OnDemandThroughput": {
+          "MaxReadRequestUnits": 20,
+          "MaxWriteRequestUnits": 20
+        },
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "pk",
+            "AttributeType": "S"
+          },
+          {
+            "AttributeName": "sk",
+            "AttributeType": "S"
+          }
+        ],
+        "KeySchema": [
+          {
+            "AttributeName": "pk",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "sk",
+            "KeyType": "RANGE"
+          }
+        ],
+        "TimeToLiveSpecification": {
+          "AttributeName": "ttl",
+          "Enabled": true
+        },
+        "DeletionProtectionEnabled": false
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Ephemeral DynamoDB staging memory, identity, invite and session rows",
+          "must": [
+            "No live table imports",
+            "same pk/sk schema",
+            "capped on-demand throughput"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "Snapshots": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "${AWS::StackName}-snapshots-${AWS::AccountId}"
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "expire-fixtures",
+              "Status": "Enabled",
+              "ExpirationInDays": 3,
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Ephemeral snapshot storage for synthetic test only; no versioning to simplify teardown",
+          "must": [
+            "Never use production snapshots"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "SnapshotPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "Snapshots"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "Snapshots",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${Snapshots.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": false
+                }
+              }
+            }
+          ]
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Deny requests without TLS",
+          "must": [
+            "No public assets"
+          ]
+        }
+      }
+    },
+    "Vectors": {
+      "Type": "AWS::S3Vectors::VectorBucket",
+      "Properties": {
+        "VectorBucketName": {
+          "Fn::Sub": "${AWS::StackName}-vectors-${AWS::AccountId}"
+        },
+        "EncryptionConfiguration": {
+          "SseType": "AES256"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate empty vector bucket needed because runtime requires a vector index",
+          "must": [
+            "Do not read production vector data"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "VectorIndex": {
+      "Type": "AWS::S3Vectors::Index",
+      "Properties": {
+        "VectorBucketArn": {
+          "Fn::GetAtt": [
+            "Vectors",
+            "VectorBucketArn"
+          ]
+        },
+        "IndexName": "memories-titan-v2-256",
+        "DataType": "float32",
+        "Dimension": 256,
+        "DistanceMetric": "cosine"
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Match existing runtime embedding vector dimension and metric",
+          "must": [
+            "No production index"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "ApiLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${AWS::StackName}-api"
+        },
+        "RetentionInDays": 3
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Minimal short-retention staging diagnostics; app does not log user or invitation secrets",
+          "must": [
+            "Staging logs only"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "GuardLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Sub": "/aws/lambda/${AWS::StackName}-signup-guard"
+        },
+        "RetentionInDays": 3
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Minimal short-retention staging diagnostics; app does not log user or invitation secrets",
+          "must": [
+            "Staging logs only"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "SignupGuardRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-signup-guard"
+        },
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "stage-logs-only",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${GuardLogs.Arn}:*"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Pre-signup guard requires only its own log group",
+          "must": [
+            "Never pass SES or data-store permission"
+          ]
+        }
+      }
+    },
+    "SignupGuard": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${AWS::StackName}-signup-guard"
+        },
+        "Runtime": "python3.13",
+        "Handler": "index.handler",
+        "Role": {
+          "Fn::GetAtt": [
+            "SignupGuardRole",
+            "Arn"
+          ]
+        },
+        "MemorySize": 128,
+        "Timeout": 5,
+        "Environment": {
+          "Variables": {
+            "ALLOWED_EMAILS": {
+              "Fn::Join": [
+                ",",
+                {
+                  "Ref": "FixtureEmails"
+                }
+              ]
+            }
+          }
+        },
+        "Code": {
+          "ZipFile": "import os\n\ndef handler(event, context):\n    permitted = {x.strip().casefold() for x in os.environ['ALLOWED_EMAILS'].split(',')}\n    email = event.get('request', {}).get('userAttributes', {}).get('email', '').strip().casefold()\n    if email not in permitted:\n        raise ValueError('This is a restricted staging environment.')\n    return event\n"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Reject every non-fixture signup without sending validation email or bypassing actual proof",
+          "must": [
+            "Never auto-confirm or auto-verify; allowlist only"
+          ]
+        }
+      }
+    },
+    "Gateway": {
+      "Type": "AWS::ApiGatewayV2::Api",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-http"
+        },
+        "ProtocolType": "HTTP"
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate HTTPS execute-api endpoint avoids production DNS and CloudFront",
+          "must": [
+            "No prod API integration"
+          ]
+        }
+      }
+    },
+    "CognitoPool": {
+      "Type": "AWS::Cognito::UserPool",
+      "Properties": {
+        "UserPoolName": {
+          "Fn::Sub": "${AWS::StackName}-creators"
+        },
+        "UserPoolTier": "ESSENTIALS",
+        "UsernameAttributes": [
+          "email"
+        ],
+        "AutoVerifiedAttributes": [
+          "email"
+        ],
+        "UsernameConfiguration": {
+          "CaseSensitive": false
+        },
+        "DeletionProtection": "INACTIVE",
+        "MfaConfiguration": "OFF",
+        "Policies": {
+          "PasswordPolicy": {
+            "MinimumLength": 8,
+            "RequireUppercase": true,
+            "RequireLowercase": true,
+            "RequireNumbers": true,
+            "RequireSymbols": true,
+            "TemporaryPasswordValidityDays": 7
+          },
+          "SignInPolicy": {
+            "AllowedFirstAuthFactors": [
+              "PASSWORD",
+              "EMAIL_OTP"
+            ]
+          }
+        },
+        "EmailConfiguration": {
+          "EmailSendingAccount": "DEVELOPER",
+          "SourceArn": {
+            "Ref": "SesIdentityArn"
+          },
+          "From": {
+            "Fn::Sub": "Pensieve Staging <${SenderEmail}>"
+          }
+        },
+        "UserAttributeUpdateSettings": {
+          "AttributesRequireVerificationBeforeUpdate": [
+            "email"
+          ]
+        },
+        "AccountRecoverySetting": {
+          "RecoveryMechanisms": [
+            {
+              "Name": "verified_email",
+              "Priority": 1
+            }
+          ]
+        },
+        "AdminCreateUserConfig": {
+          "AllowAdminCreateUserOnly": false
+        },
+        "LambdaConfig": {
+          "PreSignUp": {
+            "Fn::GetAtt": [
+              "SignupGuard",
+              "Arn"
+            ]
+          }
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Isolated Cognito mirrors approved production auth policies, inserts pre-signup restriction for fixtures",
+          "must": [
+            "Allowlist addresses only; no imported users or automatic verification; exact email proof"
+          ]
+        }
+      },
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Delete"
+    },
+    "SignupPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "SignupGuard"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "cognito-idp.amazonaws.com",
+        "SourceAccount": {
+          "Ref": "AWS::AccountId"
+        },
+        "SourceArn": {
+          "Fn::GetAtt": [
+            "CognitoPool",
+            "Arn"
+          ]
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Allow only this staging user pool to invoke the pre-signup guard",
+          "must": [
+            "No production principals"
+          ]
+        }
+      }
+    },
+    "CognitoClient": {
+      "Type": "AWS::Cognito::UserPoolClient",
+      "Properties": {
+        "ClientName": {
+          "Fn::Sub": "${AWS::StackName}-browser"
+        },
+        "UserPoolId": {
+          "Ref": "CognitoPool"
+        },
+        "GenerateSecret": false,
+        "AllowedOAuthFlowsUserPoolClient": true,
+        "AllowedOAuthFlows": [
+          "code"
+        ],
+        "AllowedOAuthScopes": [
+          "openid",
+          "email"
+        ],
+        "SupportedIdentityProviders": [
+          "COGNITO"
+        ],
+        "ExplicitAuthFlows": [
+          "ALLOW_USER_AUTH",
+          "ALLOW_REFRESH_TOKEN_AUTH"
+        ],
+        "PreventUserExistenceErrors": "ENABLED",
+        "EnableTokenRevocation": true,
+        "CallbackURLs": [
+          {
+            "Fn::Sub": "${Gateway.ApiEndpoint}/auth/callback"
+          }
+        ],
+        "LogoutURLs": [
+          {
+            "Fn::Sub": "${Gateway.ApiEndpoint}/"
+          }
+        ],
+        "AccessTokenValidity": 15,
+        "IdTokenValidity": 15,
+        "RefreshTokenValidity": 1,
+        "TokenValidityUnits": {
+          "AccessToken": "minutes",
+          "IdToken": "minutes",
+          "RefreshToken": "days"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Browser PKCE only, no client secret; callback/redirect restricted to staging origin",
+          "must": [
+            "Never include production callbacks"
+          ]
+        }
+      }
+    },
+    "CognitoDomain": {
+      "Type": "AWS::Cognito::UserPoolDomain",
+      "Properties": {
+        "Domain": {
+          "Fn::Sub": "pensieve-stage-login-${AWS::AccountId}"
+        },
+        "UserPoolId": {
+          "Ref": "CognitoPool"
+        },
+        "ManagedLoginVersion": 2
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate managed-login prefix from production",
+          "must": [
+            "No domain/DNS change"
+          ]
+        }
+      }
+    },
+    "CognitoBranding": {
+      "Type": "AWS::Cognito::ManagedLoginBranding",
+      "Properties": {
+        "UserPoolId": {
+          "Ref": "CognitoPool"
+        },
+        "ClientId": {
+          "Ref": "CognitoClient"
+        },
+        "UseCognitoProvidedValues": true
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Use default managed login UI matching existing supported flow",
+          "must": []
+        }
+      },
+      "DependsOn": "CognitoDomain"
+    },
+    "ApiRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Fn::Sub": "${AWS::StackName}-api"
+        },
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "staging-runtime",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${ApiLogs.Arn}:*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "dynamodb:GetItem",
+                    "dynamodb:BatchGetItem",
+                    "dynamodb:Query",
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:ConditionCheckItem"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Data",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${Snapshots.Arn}/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "bedrock:InvokeModel",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ses:SendEmail",
+                  "Resource": {
+                    "Ref": "SesIdentityArn"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "ses:FromAddress": {
+                        "Ref": "SenderEmail"
+                      }
+                    },
+                    "ForAllValues:StringEqualsIgnoreCase": {
+                      "ses:Recipients": {
+                        "Ref": "FixtureEmails"
+                      }
+                    },
+                    "Null": {
+                      "ses:Recipients": "false"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ssm:GetParameter",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OwnerTokenParameter}"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3vectors:QueryVectors",
+                    "s3vectors:GetVectors"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "VectorIndex",
+                      "IndexArn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Separate least-privilege stage runtime; SES recipient allowlist, direct IAM scope to stage table/buckets/index/secret",
+          "must": [
+            "No production permissions or IAM policy widening"
+          ]
+        }
+      }
+    },
+    "ApiFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": {
+          "Fn::Sub": "${AWS::StackName}-api"
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "ApiRole",
+            "Arn"
+          ]
+        },
+        "Runtime": "nodejs24.x",
+        "Architectures": [
+          "arm64"
+        ],
+        "Handler": "dist/aws-handler.handler",
+        "MemorySize": 512,
+        "Timeout": 29,
+        "ReservedConcurrentExecutions": 2,
+        "Code": {
+          "S3Bucket": {
+            "Ref": "ArtifactBucket"
+          },
+          "S3Key": {
+            "Ref": "ArtifactKey"
+          }
+        },
+        "Environment": {
+          "Variables": {
+            "PENSIEVE_AWS_TABLE": {
+              "Ref": "Data"
+            },
+            "PENSIEVE_AWS_SNAPSHOT_BUCKET": {
+              "Ref": "Snapshots"
+            },
+            "PENSIEVE_AWS_VECTOR_BUCKET": {
+              "Fn::Sub": "${AWS::StackName}-vectors-${AWS::AccountId}"
+            },
+            "PENSIEVE_AWS_VECTOR_INDEX": "memories-titan-v2-256",
+            "PENSIEVE_PROVIDER": "bedrock",
+            "PENSIEVE_MODEL": "amazon.titan-embed-text-v2:0",
+            "PENSIEVE_EMBEDDING_DIMENSIONS": "256",
+            "PENSIEVE_PUBLIC_URL": {
+              "Fn::GetAtt": [
+                "Gateway",
+                "ApiEndpoint"
+              ]
+            },
+            "PENSIEVE_OWNER_TOKEN_PARAMETER": {
+              "Ref": "OwnerTokenParameter"
+            },
+            "PENSIEVE_COGNITO_ISSUER": {
+              "Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoPool}"
+            },
+            "PENSIEVE_COGNITO_CLIENT_ID": {
+              "Ref": "CognitoClient"
+            },
+            "PENSIEVE_COGNITO_DOMAIN": {
+              "Fn::Sub": "https://${CognitoDomain}.auth.${AWS::Region}.amazoncognito.com"
+            },
+            "PENSIEVE_SES_REGION": {
+              "Ref": "AWS::Region"
+            },
+            "PENSIEVE_EMAIL_FROM": {
+              "Ref": "SenderEmail"
+            },
+            "NODE_OPTIONS": "--enable-source-maps"
+          }
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Deploy exact CI-verified ARM64 bundle; no worker required for synchronous onboarding delivery",
+          "must": [
+            "Stage-only environment/role and test build"
+          ]
+        }
+      },
+      "DependsOn": [
+        "SignupPermission",
+        "CognitoBranding"
+      ]
+    },
+    "GatewayIntegration": {
+      "Type": "AWS::ApiGatewayV2::Integration",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Gateway"
+        },
+        "IntegrationType": "AWS_PROXY",
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "ApiFunction",
+            "Arn"
+          ]
+        },
+        "PayloadFormatVersion": "2.0",
+        "TimeoutInMillis": 29000
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "HTTP API proxy to staging only",
+          "must": [
+            "Stage Lambda only"
+          ]
+        }
+      }
+    },
+    "GatewayRoute": {
+      "Type": "AWS::ApiGatewayV2::Route",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Gateway"
+        },
+        "RouteKey": "$default",
+        "Target": {
+          "Fn::Sub": "integrations/${GatewayIntegration}"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Route existing application endpoints",
+          "must": [
+            "No API changes in prod"
+          ]
+        }
+      }
+    },
+    "GatewayPermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "FunctionName": {
+          "Ref": "ApiFunction"
+        },
+        "Action": "lambda:InvokeFunction",
+        "Principal": "apigateway.amazonaws.com",
+        "SourceAccount": {
+          "Ref": "AWS::AccountId"
+        },
+        "SourceArn": {
+          "Fn::Sub": "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Gateway}/*/*"
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Permit only staging API Gateway to call staging lambda",
+          "must": [
+            "No production/API wildcard across gateways"
+          ]
+        }
+      }
+    },
+    "GatewayStage": {
+      "Type": "AWS::ApiGatewayV2::Stage",
+      "Properties": {
+        "ApiId": {
+          "Ref": "Gateway"
+        },
+        "StageName": "$default",
+        "AutoDeploy": true,
+        "DefaultRouteSettings": {
+          "ThrottlingBurstLimit": 10,
+          "ThrottlingRateLimit": 5
+        }
+      },
+      "Metadata": {
+        "com.aws.cloudformation.Context": {
+          "why": "Small throttled staging API; no scheduled worker",
+          "must": [
+            "No custom domain"
+          ]
+        }
+      },
+      "DependsOn": [
+        "GatewayRoute",
+        "GatewayPermission"
+      ]
+    }
+  },
+  "Outputs": {
+    "PublicUrl": {
+      "Description": "Isolated staging application origin",
+      "Value": {
+        "Fn::GetAtt": [
+          "Gateway",
+          "ApiEndpoint"
+        ]
+      }
+    },
+    "PoolId": {
+      "Description": "Isolated Cognito user pool ID",
+      "Value": {
+        "Ref": "CognitoPool"
+      }
+    },
+    "FunctionName": {
+      "Description": "Staging API function",
+      "Value": {
+        "Ref": "ApiFunction"
+      }
+    },
+    "TableName": {
+      "Description": "Staging identity/memory table",
+      "Value": {
+        "Ref": "Data"
+      }
+    },
+    "SnapshotBucket": {
+      "Description": "Isolated snapshots bucket",
+      "Value": {
+        "Ref": "Snapshots"
+      }
+    },
+    "VectorBucket": {
+      "Description": "Isolated vectors bucket",
+      "Value": {
+        "Fn::Sub": "${AWS::StackName}-vectors-${AWS::AccountId}"
+      }
+    }
+  }
+}
