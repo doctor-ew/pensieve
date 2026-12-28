@@ -15,6 +15,7 @@ import {AwsTeamStore} from './aws-team-store.js';
 import {AwsShareStore} from './aws-share-store.js';
 import {AwsLoginStates,AwsHostedSessions} from './aws-sessions.js';
 import {AwsConnectorStorage} from './aws-connector-storage.js';
+import {AwsPoolInvitations} from './pool-invitations.js';
 import {AwsDeliveryLedger} from './aws-delivery.js';
 import {AwsVectors,bedrockEmbeddings} from './aws-vectors.js';
 import {cognitoFromEnv} from './cognito.js';
@@ -47,9 +48,11 @@ export async function createAwsRuntime(){
  }});
  const verification=verificationGuard(undefined,{check:(action,address,scope)=>delivery.checkVerification(action,address,scope??'')});
  const admin=createAwsAdmin({db,sessions,store,shares,audit,issuer:required('PENSIEVE_COGNITO_ISSUER'),publicUrl});
- const server=createTeamServer(store,{repositories,ownerToken,publicUrl,provider,maxMemoryBatch:16,maintenance:async()=>(await db.get('SYSTEM','MIGRATION'))?.state==='importing',shareStore:shares,sessionStore:sessions,cognito:cognitoFromEnv(publicUrl,new AwsLoginStates(db)),delivery,mailer,verification,handleExtra:async(req,res)=>{
+ const poolInvitations=new AwsPoolInvitations(db,mailer?(actor,pool,invite,message)=>delivery.sendPoolInvitation(actor,pool,invite.id,message,mailer):undefined);
+ const server=createTeamServer(store,{poolInvitations,repositories,ownerToken,publicUrl,provider,maxMemoryBatch:16,maintenance:async()=>(await db.get('SYSTEM','MIGRATION'))?.state==='importing',shareStore:shares,sessionStore:sessions,cognito:cognitoFromEnv(publicUrl,new AwsLoginStates(db)),delivery,mailer,verification,handleExtra:async(req,res)=>{
   if(await admin.handle(req,res))return true;
   if(!isConnectorPath(new URL(req.url??'/',publicUrl).pathname))return false;connector.app(req,res);return true;
  }});
  return{...resources,server,observe:httpAudit(audit,sessions,store),close:()=>{connector.close();server.close();}};
 }
+

@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import {emailAddress} from './executive.js';
-export interface InvitationMessage {email:string;title:string;url:string;expiresAt:number;verified:boolean}
+export interface InvitationMessage {email:string;title:string;url:string;expiresAt:number;verified:boolean;kind?:'pool-invitation'}
 export interface SecureMailer {sendCode(email:string,code:string):Promise<void>;sendInvitation(message:InvitationMessage):Promise<void>}
 export interface DeliveryStatus {email:string;status:string}
 export class DeliveryLedger{
@@ -50,3 +50,4 @@ export class DeliveryLedger{
  }
  status(share:string){return this.statuses([share]).get(share)??[];}
 }
+

@@ -53,3 +53,29 @@ test('AC7 AWS registration rejects a full minute without publishing a client and
  const id=randomUUID(),entry={table:'connector_clients' as const,key:id,row:{body:JSON.stringify({client_id:id,client_id_issued_at:Math.floor(now/1000)})}};
  await assert.rejects(store.registerClient(entry,now),/capacity/);assert.equal(await store.get('connector_clients',id),undefined);now+=60000;await store.registerClient(entry,now);assert.ok(await store.get('connector_clients',id));
 });
+
+
+test('Pool invitations are verified-recipient bound, expiring, revocable, atomic and preserve established roles',{skip:!table},async t=>{
+ const {AwsPoolInvitations}=await import('../src/pool-invitations.js');
+ const f=awsIdentityFixture();t.after(f.close);let now=Date.now();const team=await AwsTeamStore.open(f.db),sessions=new AwsHostedSessions(f.db,()=>now),invites=new AwsPoolInvitations(f.db,undefined,()=>now);
+ const owner=await team.createUser('owner-'+randomUUID()),pool=await team.createPool(owner.user.id,'Shared','shared'),privatePool=await team.createPool(owner.user.id,'Private','private');
+ const identity={issuer:'fixture',subject:randomUUID(),email:'recipient-'+randomUUID()+'@example.com'},recipient=await team.accessUser(identity.issuer,identity.subject,identity.email),token=await sessions.create(recipient.id,identity),session=(await sessions.get(token))!;
+ const outsiderIdentity={issuer:'fixture',subject:randomUUID(),email:'different@example.com'},outsider=await team.accessUser(outsiderIdentity.issuer,outsiderIdentity.subject,outsiderIdentity.email),outsiderToken=await sessions.create(outsider.id,outsiderIdentity),outsiderSession=(await sessions.get(outsiderToken))!;
+ await assert.rejects(invites.create(owner.user.id,privatePool.id,identity.email,'reader'));
+ await assert.rejects(invites.create(outsider.id,pool.id,identity.email,'reader'));
+ const invitation=await invites.create(owner.user.id,pool.id,identity.email.toUpperCase(),'reader');
+ const list=await invites.list(owner.user.id,pool.id);assert.equal(list[0].email,identity.email);assert.ok(!JSON.stringify(list).includes(invitation.token));
+ await assert.rejects(invites.list(outsider.id,pool.id));
+ assert.equal((await team.listPools(recipient.id)).length,0);
+ const [first,second]=await Promise.all([invites.start(invitation.token),invites.start(invitation.token)]);
+ assert.equal(await invites.pending(first),true);
+ await assert.rejects(invites.accept(first,outsiderToken,outsiderSession),/verified email/);
+ await assert.rejects(invites.accept(first,token,{userId:recipient.id}),/verified email/);
+ const results=await Promise.allSettled([invites.accept(first,token,session),invites.accept(second,token,session)]);
+ assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+ assert.equal((await team.getPool(recipient.id,pool.id)).role,'reader');
+ await assert.rejects(invites.start(invitation.token));await assert.rejects(invites.accept(first,token,session));await assert.rejects(invites.accept(second,token,session));
+ const upgrade=await invites.create(owner.user.id,pool.id,identity.email,'writer');await assert.rejects(invites.accept(await invites.start(upgrade.token),token,session),/different pool access/);assert.equal((await team.getPool(recipient.id,pool.id)).role,'reader');
+ const revoked=await invites.create(owner.user.id,pool.id,identity.email,'reader'),pending=await invites.start(revoked.token);await invites.revoke(owner.user.id,pool.id,revoked.id);await assert.rejects(invites.accept(pending,token,session));await assert.rejects(invites.start(revoked.token));
+ const expired=await invites.create(owner.user.id,pool.id,identity.email,'reader');now+=49*3600000;await assert.rejects(invites.start(expired.token));
+});
