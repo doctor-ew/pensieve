@@ -11,6 +11,7 @@ export function sesMailerFromEnv():SecureMailer|undefined{
  }
  return {
  sendCode:(email,code)=>send(email,'Your Pensieve sign-in code','Your code is '+code+'. It expires in 10 minutes. If you did not request it, ignore this email.'),
- sendInvitation:m=>send(m.email,'Pensieve: '+m.title,'You have been invited to view "'+m.title+'".\n\n'+m.url+'\n\n'+(m.verified?'Verify your invited email address to open these memories.':'Anyone with this complete link can open these memories.')+'\nAccess ends '+new Date(m.expiresAt).toISOString()+'.'),
+ sendInvitation:m=>m.kind==='pool-invitation'?send(m.email,'Your Pensieve pool invitation','Open this invitation and sign in with the email address that received it. Confirm to join the shared pool.\n\n'+m.url+'\n\nThis one-time invitation expires '+new Date(m.expiresAt).toISOString()+'.') : send(m.email,'Pensieve: '+m.title,'You have been invited to view "'+m.title+'".\n\n'+m.url+'\n\n'+(m.verified?'Verify your invited email address to open these memories.':'Anyone with this complete link can open these memories.')+'\nAccess ends '+new Date(m.expiresAt).toISOString()+'.'),
  };
 }
+

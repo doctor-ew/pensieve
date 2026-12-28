@@ -10,7 +10,7 @@ not need the source checkout. [Hosted setup](INSTALL-ANOTHER-LAPTOP.md#use-the-h
 
 | Starting point | Supported entry | Where identity is completed |
 | --- | --- | --- |
-| Web browser | **Create account** or **Sign in** on Pensieve | Hosted browser identity page, then back to Pensieve. |
+| Web browser | **Continue with email** or **Create an account** on Pensieve | Hosted browser identity page, then back to Pensieve. |
 | Terminal CLI | `pensieve connect https://pensieve.doctorew.com` | Browser sign-in and approval; the waiting terminal receives the result. |
 | Local Pensieve MCP adapter | Ask the agent to call `connect_pensieve` | The tool returns a link for you to open and approve; retry the original tool afterward. |
 | Native remote MCP in a chat app or IDE | Add the Pensieve MCP URL in the host's connector settings, then authorize | The host starts browser OAuth and receives its own connection. Availability depends on the app, account and workspace policy. |
@@ -38,15 +38,19 @@ recall in the actual host after authorization. [Verification limits](admin-overs
 
 ## 1. Sign in and choose your pool
 
-Open the app and use **Create account** if you need an account, or **Sign in** if you
-already have one. Use your own account on each machine. A new account does not inherit
+Open the app and use **Continue with email** for existing accounts, or **Create an account** if you are new. Both use the hosted identity flow, which may ask for a password or verification. Existing personal invitation tokens remain available under **Have an existing personal invitation?**. A link to a specific pool returns there after hosted login when the account has access; an inaccessible pool never silently selects another destination. Use your own account on each machine. A new account does not inherit
 another person's pools. [Sign-in controls](../web/team.html#L3),
 [authorization](../src/aws-team-store.ts#L35).
 
-Create a private pool for yourself, or a shared pool for collaboration. To join an
-existing shared pool, give its owner the member ID displayed after sign-in. The owner
-opens **Team members**, enters that ID, and grants **Read and download** or
-**Save and share**. Only owners can grant access; private pools cannot add members.
+Create a private pool for yourself, or a shared pool for collaboration. In hosted AWS mode,
+the owner opens **Pool access · ongoing collaboration**, supplies the recipient's email,
+and selects **Read and download** or **Save and share**. Copy the invitation link,
+show or scan its QR code, or send an email when delivery is configured. The recipient
+opens it, signs in (or creates an account) with the invited verified email, and explicitly
+accepts the invitation. It expires after 48 hours, is single use, and may be revoked by
+its owner before acceptance. The QR represents the invitation, not a login credential.
+For other storage modes, or legacy workflows, the owner can still grant access by
+member ID under the advanced control. Only owners can grant access; private pools cannot add members.
 [Pool controls](../web/team.html#L5), [membership controls](../web/team.html#L12),
 [membership enforcement](../src/aws-team-store.ts#L47).
 
@@ -95,7 +99,7 @@ Sources: [connection selection](../src/team-cli.ts#L13),
 ## Share with people
 
 For continuing collaboration, grant shared-pool membership as above. For a selected
-snapshot, use **Share selected memories**, choose **Only invited emails** or
+snapshot, use **Share snapshot**, choose **Only invited emails** or
 **Anyone with the complete link**, review the brief and expiry, and create private
 invitations. Snapshot access is separate from pool membership. Revoke shares separately;
 already downloaded copies cannot be recalled. [Sharing controls](../web/team.html#L11).

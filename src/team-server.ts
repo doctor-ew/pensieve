@@ -11,6 +11,8 @@ import type {VerificationGuard} from './verification-guard.js';
 import type {TeamRepository,ShareRepository,DeliveryRepository} from './repositories.js';
 import type {CognitoAuth} from './cognito.js';
 import type {HostedSessions} from './hosted-sessions.js';
+import type {PoolInvitationService} from './pool-invitations.js';
+import {createPoolInviteRoutes} from './pool-invite-routes.js';
 import {createIdentityRoutes} from './identity-routes.js';
 import { resolvePolicy } from './policy.js';
 import type { EmbeddingProvider, Memory, Bundle } from './types.js';
@@ -24,7 +26,7 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   return value;
 }
 export interface TeamServerOptions {
-  repositories?:RepositoryService;
+  repositories?:RepositoryService; poolInvitations?:PoolInvitationService;
   ownerToken: string; publicUrl: string; maxMemoryBatch?:number; maintenance?:()=>Promise<boolean>; readerUrl?:string; openSignup?:boolean; access?:AccessVerifier; mailer?:SecureMailer; verification?:VerificationGuard; provider?: EmbeddingProvider; shareStore?: ShareRepository; delivery?:DeliveryRepository; sessionStore?:HostedSessions; cognito?:CognitoAuth;
   handleExtra?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
 }
@@ -35,7 +37,8 @@ export function createTeamServer(store: TeamRepository, options: TeamServerOptio
   if(readerUrl.protocol!=='https:'&&!(readerUrl.protocol==='http:'&&['localhost','127.0.0.1'].includes(readerUrl.hostname)))throw Error('HTTPS reader URL required');
   if (options.ownerToken.length < 32) throw new Error('Operator token must contain at least 32 characters');
   if (publicUrl.protocol !== 'https:' && !(publicUrl.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(publicUrl.hostname))) throw new Error('HTTPS required');
-  const identityRoutes = createIdentityRoutes(store, {...options, emailReady: !!options.mailer}, {body, HttpError});
+  const poolInviteRoutes=options.poolInvitations&&options.sessionStore&&options.cognito?createPoolInviteRoutes(options.poolInvitations,options.sessionStore,publicUrl,body):undefined;
+  const identityRoutes = createIdentityRoutes(store, {...options, poolInvitationsReady:!!poolInviteRoutes, emailReady: !!options.mailer}, {body, HttpError});
   const rates = new Map<string, { time: number; count: number }>();
   const delivery:DeliveryRepository|undefined=options.delivery??(options.shareStore instanceof ShareStore?new DeliveryLedger(options.shareStore.db):undefined);
   const reader = options.shareStore ? createShareServer(options.shareStore, { ownerToken: options.ownerToken, publicUrl: readerUrl.href, emailReady: !!options.mailer, verification:options.verification, mailer: { async sendCode(email,code) { if(!options.mailer||!delivery)throw Error('Email delivery not configured'); (await delivery.reserveCode(email)); await options.mailer.sendCode(email,code); } } }) : undefined;
@@ -65,9 +68,10 @@ export function createTeamServer(store: TeamRepository, options: TeamServerOptio
       if (options.handleExtra && await options.handleExtra(req, res)) return;
       if (reader && (/^\/s\/[a-f0-9]{32}$/.test(path) || /^\/api\/reader\/[a-f0-9]{32}(?:\/[a-z-]+)?$/.test(path) || ['/reader.js', '/style.css', '/reader-security.js'].includes(path))) { reader.emit('request', req, res); return; }
       if (req.method === 'GET' && path === '/health') { reply(200, { status: 'ok' }); return; }
-      const asset = path === '/connect' ? 'connect.html' : path === '/connect.js' ? 'connect.js' : path === '/' ? 'team.html' : path === '/team.js' ? 'team.js' : path === '/style.css' ? 'style.css' : undefined;
+      const asset = path === '/connect' ? 'connect.html' : path === '/connect.js' ? 'connect.js' : path === '/' ? 'team.html' : path === '/team.js' ? 'team.js' : path === '/invite-qr.js' ? 'invite-qr.js' : path === '/style.css' ? 'style.css' : undefined;
       if (req.method === 'GET' && asset) { res.writeHead(200, { 'Content-Type': asset.endsWith('.js') ? 'text/javascript' : asset.endsWith('.css') ? 'text/css' : 'text/html' }); res.end(await readFile(new URL(`../web/${asset}`, import.meta.url))); return; }
       if (!path.startsWith('/api/team/')) { reply(404, { error: 'Not found' }); return; }
+      if(poolInviteRoutes&&await poolInviteRoutes(req,res,url))return;
       const user = await identityRoutes.team(req, res, url, accessIdentity);
       if (!user) return;
       if(options.repositories&&req.method==='POST'&&path.startsWith('/api/team/repositories/')){reply(200,await repositoryRequest(options.repositories,user.id,path.slice('/api/team/repositories/'.length),await body(req)));return;}
@@ -146,3 +150,4 @@ export function createTeamServer(store: TeamRepository, options: TeamServerOptio
     } catch (error) { const status = error instanceof HttpError || error instanceof TeamAccessError ? error.status : 400; reply(status, { error: error instanceof Error ? error.message : 'Request failed' }); }
   });
 }
+

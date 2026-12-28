@@ -22,7 +22,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: node scripts/create-repository-test-table.mjs
-      - run: node --import tsx --test test/repository-aws.test.ts
+      - run: node --import tsx --test --test-concurrency=1 test/repository-aws.test.ts test/pool-invitations-aws.test.ts
   terraform:
     runs-on: ubuntu-latest
     steps:
@@ -52,9 +52,12 @@ jobs:
           mkdir /tmp/pensieve-aws-smoke
           unzip -q /tmp/pensieve-aws.zip -d /tmp/pensieve-aws-smoke
           test -f /tmp/pensieve-aws-smoke/web/team.html
+          test -f /tmp/pensieve-aws-smoke/web/invite-qr.js
+          test -f /tmp/pensieve-aws-smoke/web/QR-LICENSE.txt
           node --input-type=module -e "for (const n of ['aws-handler','aws-worker']) { const m=await import('/tmp/pensieve-aws-smoke/dist/'+n+'.js'); if(typeof m.handler!=='function') throw Error(n+' handler missing'); }"
       - uses: actions/upload-artifact@v4
         with:
           name: pensieve-aws-lambda
           path: /tmp/pensieve-aws.zip
           retention-days: 7
+

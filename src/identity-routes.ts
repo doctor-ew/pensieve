@@ -14,6 +14,7 @@ interface IdentityOptions {
   sessionStore?: HostedSessions;
   cognito?: CognitoAuth;
   emailReady: boolean;
+  poolInvitationsReady?:boolean;
 }
 interface HttpHelpers {
   body(req: IncomingMessage): Promise<Record<string, unknown>>;
@@ -37,7 +38,15 @@ export function createIdentityRoutes(store: TeamRepository, options: IdentityOpt
       }
       if(options.cognito && req.method==='GET' && path==='/auth/callback'){
         const binding=/(?:^|;\s*)pensieve_login=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie??'')?.[1]??'';
-        const {identity,returnTo}=await options.cognito.complete({code:url.searchParams.get('code')??'',state:url.searchParams.get('state')??'',browserBinding:binding});
+        let login: Awaited<ReturnType<CognitoAuth['complete']>>;
+        try { login=await options.cognito.complete({code:url.searchParams.get('code')??'',state:url.searchParams.get('state')??'',browserBinding:binding}); }
+        catch {
+          // Fail closed, but give the person a clean way to start a new browser-bound attempt.
+          // Never echo callback code/state, error details or an untrusted return destination.
+          res.writeHead(400,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
+          res.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pensieve · Sign-in interrupted</title><link rel="stylesheet" href="/style.css"></head><body class="reader"><main><h1>Sign-in interrupted</h1><p>Your login may have expired or opened in a different browser. Start a new attempt in this browser. No account access was granted.</p><p><a href="/auth/login">Try again</a> · <a href="/">Return to Pensieve</a></p></main></body></html>');return true;
+        }
+        const {identity,returnTo}=login;
         const user=await store.accessUser(identity.issuer,identity.subject,identity.email);
         const token=await options.sessionStore!.create(user.id,identity);
         res.setHeader('Set-Cookie',[cookie(token,43_200),`pensieve_login=; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=0${publicUrl.protocol==='https:'?'; Secure':''}`]);
@@ -61,7 +70,7 @@ export function createIdentityRoutes(store: TeamRepository, options: IdentityOpt
         if (!bearer || !timingSafeEqual(hash(bearer), hash(options.ownerToken))) throw new HttpError(401, 'Operator authentication required');
         const input = await body(req); reply(201, (await store.createUser(input.name as string))); return;
       }
-      if(path==='/api/team/signin-options'&&req.method==='GET'){reply(200,{openSignup:!!options.openSignup,loginUrl:options.cognito?'/auth/login':undefined,signupUrl:options.cognito?'/auth/signup':undefined});return;}
+      if(path==='/api/team/signin-options'&&req.method==='GET'){reply(200,{openSignup:!!options.openSignup,loginUrl:options.cognito?'/auth/login':undefined,signupUrl:options.cognito?'/auth/signup':undefined,...(options.poolInvitationsReady?{poolInvitations:true}:{})});return;}
       if (path === '/api/team/access-session' && req.method === 'POST') {
         if(req.headers.origin!==publicUrl.origin)throw new HttpError(403,'Same-origin sign-in required');
         if(!options.openSignup||!accessIdentity?.subject||!accessIdentity.email)throw new HttpError(401,'Verified human identity required');
@@ -103,7 +112,7 @@ export function createIdentityRoutes(store: TeamRepository, options: IdentityOpt
         const token=await options.sessionStore.create(linked.id,current.identity);
         res.setHeader('Set-Cookie',cookie(token,43_200));reply(200,{user:linked});return;
       }
-      if (path === '/api/team/me' && req.method === 'GET') { reply(200, { user, capabilities:{email:options.emailReady,linkIdentity:!!options.cognito,personalToken:!!store.rotatePersonalToken} }); return; }
+      if (path === '/api/team/me' && req.method === 'GET') { reply(200, { user, capabilities:{email:options.emailReady,linkIdentity:!!options.cognito,personalToken:!!store.rotatePersonalToken,...(options.poolInvitationsReady?{poolInvitations:true}:{})} }); return; }
       if (path === '/api/team/logout' && req.method === 'POST') { if (sessionToken) {if(options.sessionStore)await options.sessionStore.destroy(sessionToken);else sessions.delete(hash(sessionToken).toString('hex'));} res.setHeader('Set-Cookie', cookie('', 0)); reply(200, { ok: true, ...(options.cognito?{logoutUrl:options.cognito.logoutUrl()}:{}) }); return; }
       return user;
     },

@@ -17,6 +17,19 @@ export class AwsDeliveryLedger implements DeliveryRepository {
   }return actions;
  }
  async reserveCode(email:string):Promise<void>{for(let attempt=0;attempt<5;attempt++){try{await this.db.transact(await this.quotaActions('verification',emailAddress(email)));return;}catch(error){if(!conditionalFailure(error)||attempt===4)throw error;}}}
+ /** Synchronous single-attempt, quota-limited delivery. No link verifier is stored. */
+ async sendPoolInvitation(actor:string,pool:string,id:string,message:InvitationMessage,mailer:SecureMailer):Promise<DeliveryStatus>{
+  const pk='POOL-INVITE-MAIL#'+id,sk='META',email=emailAddress(message.email),poolPk='POOL#'+pool;
+  for(let attempt=0;attempt<5;attempt++){
+   const receipt=await this.db.get(pk,sk);if(receipt)return {email,status:receipt.status==='sending'?'unknown':String(receipt.status)};
+   const row=await this.db.get(poolPk,'INVITE#'+id),p=await this.db.get(poolPk,'META'),member=await this.db.get(poolPk,'MEMBER#'+actor),user=await this.db.get('USER#'+actor,'META');
+   if(!user?.active||!p||p.visibility!=='shared'||p.owner!==actor||member?.role!=='owner'||!row||row.creator!==actor||row.email!==email||row.state!=='pending'||Number(row.expiresAt)<=this.now())throw Error('Invitation unavailable');
+   try{await this.db.transact([this.db.check(poolPk,'INVITE#'+id,'version=:v AND expiresAt>:now',{':v':row.version,':now':this.now()}),this.db.check(poolPk,'META','version=:v',{':v':p.version}),this.db.check(poolPk,'MEMBER#'+actor,'version=:v',{':v':member.version}),this.db.check('USER#'+actor,'META','active=:yes AND version=:v',{':yes':true,':v':user.version}),...await this.quotaActions(actor,email),this.db.putAction({pk,sk,email,status:'sending',ttl:row.ttl},'attribute_not_exists(pk)')]);break;}
+   catch(e){if(!conditionalFailure(e)||attempt===4)throw e;}
+  }
+  let status='sent';try{await mailer.sendInvitation(message);}catch{status='unknown';}
+  await this.db.put({pk,sk,email,status,ttl:Math.ceil((message.expiresAt+86400000)/1000)});return {email,status};
+ }
  private async authorization(actor:string,share:string):Promise<{snapshot:Snapshot;meta:AwsShareMeta;actions:AwsWrite[]}>{
   const meta=await this.shares.metadata(share);if(typeof meta.poolId!=='string'||typeof meta.creatorId!=='string')throw Error('Share unavailable');
   await this.team.authorizeShareRevocation(actor,meta.poolId,share);
@@ -60,3 +73,4 @@ export class AwsDeliveryLedger implements DeliveryRepository {
  }
  async checkVerification(action:'code'|'verify',address:string,scope:string):Promise<void>{const now=this.now(),pk='VERIFY-RATE#'+hash(JSON.stringify([action,address,scope]));try{await this.db.client.send(new UpdateCommand({TableName:this.db.table,Key:{pk,sk:String(Math.floor(now/60000))},UpdateExpression:'SET #ttl = :ttl ADD #n :one',ConditionExpression:'attribute_not_exists(#n) OR #n < :max',ExpressionAttributeNames:{'#n':'count','#ttl':'ttl'},ExpressionAttributeValues:{':ttl':Math.ceil((now+120000)/1000),':one':1,':max':action==='code'?10:30}}));}catch(error){if(conditionalFailure(error))throw Error('Too many verification requests');throw error;}}
 }
+
