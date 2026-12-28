@@ -37,7 +37,15 @@ export function createIdentityRoutes(store: TeamRepository, options: IdentityOpt
       }
       if(options.cognito && req.method==='GET' && path==='/auth/callback'){
         const binding=/(?:^|;\s*)pensieve_login=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie??'')?.[1]??'';
-        const {identity,returnTo}=await options.cognito.complete({code:url.searchParams.get('code')??'',state:url.searchParams.get('state')??'',browserBinding:binding});
+        let login: Awaited<ReturnType<CognitoAuth['complete']>>;
+        try { login=await options.cognito.complete({code:url.searchParams.get('code')??'',state:url.searchParams.get('state')??'',browserBinding:binding}); }
+        catch {
+          // Fail closed, but give the person a clean way to start a new browser-bound attempt.
+          // Never echo callback code/state, error details or an untrusted return destination.
+          res.writeHead(400,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
+          res.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pensieve · Sign-in interrupted</title><link rel="stylesheet" href="/style.css"></head><body class="reader"><main><h1>Sign-in interrupted</h1><p>Your login may have expired or opened in a different browser. Start a new attempt in this browser. No account access was granted.</p><p><a href="/auth/login">Try again</a> · <a href="/">Return to Pensieve</a></p></main></body></html>');return true;
+        }
+        const {identity,returnTo}=login;
         const user=await store.accessUser(identity.issuer,identity.subject,identity.email);
         const token=await options.sessionStore!.create(user.id,identity);
         res.setHeader('Set-Cookie',[cookie(token,43_200),`pensieve_login=; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=0${publicUrl.protocol==='https:'?'; Secure':''}`]);
